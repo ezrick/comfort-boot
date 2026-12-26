@@ -1,0 +1,7 @@
+# 编译中间产物（out/comfort.jar 与 out/install.sh 为安装所需，保留）
+out/classes/
+out/tests/
+out/manifest.mf
+out/*.zip
+# 安装与检查脚本在本地产生的日志
+*.log
