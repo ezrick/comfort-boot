@@ -7,13 +7,12 @@ if ((Get-FileHash $hmi).Hash -ne 'C27E37F93B9877C023487AF8566E5CB33B9475835FCEE6
 }
 $out = Join-Path $PSScriptRoot 'out'
 $null = New-Item -ItemType Directory -Force -Path "$out\classes","$out\tests"
-& "$jdk\bin\javac.exe" -encoding UTF-8 -source 8 -target 8 -Xlint:-options -cp $hmi -d "$out\classes" "$PSScriptRoot\src\Start.java" "$PSScriptRoot\src\Comfort.java"
+& "$jdk\bin\javac.exe" -encoding UTF-8 -source 8 -target 8 -Xlint:-options -cp $hmi -d "$out\classes" "$PSScriptRoot\src\Start.java" "$PSScriptRoot\src\Comfort.java" "$PSScriptRoot\src\Ignition.java"
 if ($LASTEXITCODE) { throw 'Build failed' }
 & "$jdk\bin\javac.exe" --release 8 -encoding UTF-8 -cp "$hmi;$out\classes" -d "$out\tests" "$PSScriptRoot\test\ComfortTest.java"
 if ($LASTEXITCODE) { throw 'Test build failed' }
-$samples = Join-Path $PSScriptRoot '..\vehicle-data-probe\results\viwi\live-20261215\visible-pages.log'
-& "$jdk\bin\java.exe" -cp "$out\tests;$out\classes;$hmi" vw.comfort.ComfortTest $samples
+& "$jdk\bin\java.exe" -cp "$out\tests;$out\classes;$hmi" vw.comfort.profiles.ComfortTest
 if ($LASTEXITCODE) { throw 'Test failed' }
-Set-Content -Encoding ascii -LiteralPath "$out\manifest.mf" -Value "Agent-Class: vw.comfort.Comfort"
-& "$jdk\bin\jar.exe" cfm "$out\comfort.jar" "$out\manifest.mf" -C "$out\classes" vw
+Set-Content -Encoding ascii -LiteralPath "$out\manifest.mf" -Value "Agent-Class: vw.comfort.profiles.Ignition"
+& "$jdk\bin\jar.exe" cfm "$out\comfort.jar" "$out\manifest.mf" -C "$out\classes" vw/comfort/profiles
 if ($LASTEXITCODE) { throw 'Packaging failed' }

@@ -4,7 +4,7 @@ umask 077
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 base=/lge/app_rw/vw-comfort-boot
-run=/run/vw-comfort-boot
+run=/run/vw-comfort-profiles
 hook=/data/lge/wlan/hook.sh
 entry='  /bin/sh /lge/app_rw/vw-comfort-boot/boot.sh boot >/dev/null 2>&1 &'
 anchor='  /bin/sh /lge/app_rw/smartlight-agl/boot-start.sh >/dev/null 2>&1 &'
@@ -58,30 +58,39 @@ case "$1" in
         ;;
     status)
         if grep -Fqx "$entry" "$hook"; then echo autostart=enabled; else echo autostart=disabled; fi
+        echo trigger=ignition+1s
         if [ -f "$run/status" ]; then cat "$run/status"; else echo no-run-this-boot; fi
+        if [ -f "$base/ignition.log" ]; then tail -n 10 "$base/ignition.log"; fi
+        if [ -f "$run/fallback.log" ]; then tail -n 10 "$run/fallback.log"; fi
         ;;
-    boot)
+    boot|watch)
+        # Record the script start before hashing files, locating the HMI or starting a JVM.
+        read -r started rest < /proc/uptime
         cd "$base"
         test -s installed-this-boot
         id=$(cat /proc/sys/kernel/random/boot_id)
         test -n "$id"
-        if [ "$(cat installed-this-boot)" = "$id" ]; then exit 0; fi
+        if [ "$1" = boot ] && [ "$(cat installed-this-boot)" = "$id" ]; then exit 0; fi
         # The directory survives service, WLAN and HMI restarts, but not a Linux reboot.
         mkdir -m 700 "$run" 2>/dev/null || exit 0
         exec >"$run/log" 2>&1
+        printf '%s\n' "$started" > "$run/armed"
         echo checking > "$run/status"
         sha256sum -c package.sha256 && check_firmware || { echo check-failed > "$run/status"; exit 1; }
         install -m 600 comfort.jar "$run/comfort.jar"
-        : > "$run/armed"
-        echo waiting-for-hmi > "$run/status"
+        echo "waiting-for-hmi start_s=$started" > "$run/status"
         while [ -f "$run/armed" ]; do
-            seconds=$(cut -d. -f1 /proc/uptime)
-            if [ "$seconds" -ge 240 ]; then echo hmi-timeout > "$run/status"; exit 0; fi
-            pid=$(LayerManagerControl get surface 16 2>/dev/null | sed -n 's/.*created by pid: *\([0-9][0-9]*\).*/\1/p' | head -n 1)
+            read -r now rest < /proc/uptime
+            if [ "$((${now%.*} - ${started%.*}))" -gt 120 ]; then
+                echo "hmi-timeout start_s=$started now_s=$now sent=false" > "$run/status"
+                exit 0
+            fi
+            # The WLAN hook does not inherit the HMI's Weston runtime directory.
+            pid=$(XDG_RUNTIME_DIR=/run/platform/weston LayerManagerControl get surface 16 2>/dev/null | sed -n 's/.*created by pid: *\([0-9][0-9]*\).*/\1/p' | head -n 1)
             if [ -n "$pid" ] && [ "$(readlink "/proc/$pid/exe")" = "$java" ]; then
                 echo starting > "$run/status"
                 "$java" -Xms8m -Xmx32m -XX:ActiveProcessorCount=1 -XX:+UseSerialGC \
-                    -cp "$run/comfort.jar:/lge/hmi/jvm/lib/tools.jar" vw.comfort.Start "$pid" ||
+                    -cp "$run/comfort.jar:/lge/hmi/jvm/lib/tools.jar" vw.comfort.profiles.Start "$pid" "$1" ||
                     { echo attach-failed > "$run/status"; exit 1; }
                 exit 0
             fi
