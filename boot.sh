@@ -4,7 +4,7 @@ umask 077
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 base=/lge/app_rw/vw-comfort-boot
-run=/run/vw-comfort-profiles
+run=/run/vw-comfort-restore
 hook=/data/lge/wlan/hook.sh
 entry='  /bin/sh /lge/app_rw/vw-comfort-boot/boot.sh boot >/dev/null 2>&1 &'
 anchor='  /bin/sh /lge/app_rw/smartlight-agl/boot-start.sh >/dev/null 2>&1 &'
@@ -58,7 +58,7 @@ case "$1" in
         ;;
     status)
         if grep -Fqx "$entry" "$hook"; then echo autostart=enabled; else echo autostart=disabled; fi
-        echo trigger=ignition+1s
+        echo trigger=speed-gt-1kmh
         if [ -f "$run/status" ]; then cat "$run/status"; else echo no-run-this-boot; fi
         if [ -f "$base/ignition.log" ]; then tail -n 10 "$base/ignition.log"; fi
         if [ -f "$run/fallback.log" ]; then tail -n 10 "$run/fallback.log"; fi
@@ -90,7 +90,7 @@ case "$1" in
             if [ -n "$pid" ] && [ "$(readlink "/proc/$pid/exe")" = "$java" ]; then
                 echo starting > "$run/status"
                 "$java" -Xms8m -Xmx32m -XX:ActiveProcessorCount=1 -XX:+UseSerialGC \
-                    -cp "$run/comfort.jar:/lge/hmi/jvm/lib/tools.jar" vw.comfort.profiles.Start "$pid" "$1" ||
+                    -cp "$run/comfort.jar:/lge/hmi/jvm/lib/tools.jar" vw.comfort.restore.Start "$pid" "$1" ||
                     { echo attach-failed > "$run/status"; exit 1; }
                 exit 0
             fi

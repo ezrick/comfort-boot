@@ -1,57 +1,31 @@
-package vw.comfort.profiles;
+package vw.comfort.restore;
 
 import de.vw.mib.asl.clientapi.ASLClientAPI;
-import de.vw.mib.asl.clientapi.ASLClientAPIRegistry;
 import de.vw.mib.asl.clientapi.car.fpa.CarDrivingModeAPI;
-import de.vw.mib.asl.clientapi.car.fpa.DrivingProfile;
+import de.vw.mib.asl.clientapi.car.unit.UnitBasedInteger;
 import de.vw.mib.asl.clientapi.vehicledynamics.VehicleDynamicsAPI;
-import de.vw.mib.asl.framework.internal.framework.ServiceManager;
-
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.file.*;
-import java.util.concurrent.*;
 import static de.vw.mib.asl.clientapi.car.fpa.CarDrivingModeAPI.Enumerations.CharismaProfiles.COMFORT;
 import static de.vw.mib.asl.clientapi.car.fpa.CarDrivingModeAPI.Enumerations.CharismaProfiles.EFFICIENCY;
+import static de.vw.mib.asl.clientapi.car.unit.CarUnitAPI.Enumerations.Unit.KILOMETERS_PER_HOUR;
+import static de.vw.mib.asl.clientapi.car.unit.CarUnitAPI.Enumerations.Unit.MILES_PER_HOUR;
 
-/** One short-lived worker per ignition cycle. All factory calls run on the ASL queue. */
-public final class Comfort implements Runnable {
-    static final Path DIR = Paths.get("/run/vw-comfort-profiles");
-    private final long start;
-    private final int cycle;
-    private volatile int decisionProfile;
-    static final long DELAY_MS = 1_000;
-    // Allow a short grace period only for late profile data.
-    static final long EXPIRES_MS = DELAY_MS + 2_000;
-    private CarDrivingModeAPI mode;
-    private VehicleDynamicsAPI power;
-    private volatile boolean closed, sent;
-    private int initial;
-    private long elapsedMs;
-    private volatile long sentAtMs = -1, maxQueueMs;
-    private volatile int response = -1;
+/** One ignition cycle. State changes and requests are serialized by the factory ASL queue. */
+public final class Comfort {
+    static final Path DIR = Paths.get("/run/vw-comfort-restore");
+    static final long GAP_MS = 300;
+    final long start;
+    final int cycle;
+    private int decisionProfile;
+    private boolean closed, triggered, ecoPending;
+    private long firstAt;
 
     Comfort(long start, int cycle, int ignitionProfile) {
         this.start = start;
         this.cycle = cycle;
-        decisionProfile = ignitionProfile;
-    }
-
-    void cancel() { closed = true; }
-
-    static int targetFor(int profile) {
-        if (profile == 0) return 0;
-        return profile == EFFICIENCY ? EFFICIENCY : COMFORT;
-    }
-
-    static boolean available(DrivingProfile.List profiles, int target) {
-        if (profiles == null) return false;
-        for (int i = 0; i < profiles.size(); ++i) {
-            DrivingProfile p = profiles.get(i);
-            if (p != null && p.isProfileIdSet() && p.getProfileId() == target)
-                return p.isProfileAvailableSet() && p.getProfileAvailable();
-        }
-        return false;
+        decisionProfile = Ignition.validProfile(ignitionProfile);
     }
 
     static long millis(String uptime) {
@@ -62,126 +36,71 @@ public final class Comfort implements Runnable {
         return millis(Files.readAllLines(Paths.get("/proc/uptime")).get(0));
     }
 
-    // A busy ASL queue at startup must not shorten the 1–3 s dispatch window.
-    long deadlineNanos(long sampledAt, long elapsed) {
-        long endMs = sent ? sentAtMs + 4000 : EXPIRES_MS;
-        return sampledAt + TimeUnit.MILLISECONDS.toNanos(endMs - elapsed);
+    static double kmh(boolean valid, UnitBasedInteger speed) {
+        if (!valid || speed == null || !speed.isValueSet() || !speed.isUnitSet()) return -1;
+        int unit = speed.getUnit();
+        double value = speed.getValue();
+        if (unit == MILES_PER_HOUR) value *= 1.609344;
+        else if (unit != KILOMETERS_PER_HOUR) return -1;
+        return value >= 0 && value <= 260 ? value : -1;
     }
 
-    static String awaitAsl(FutureTask<String> task, long deadline)
-            throws InterruptedException, ExecutionException {
-        try {
-            return task.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS);
-        } catch (TimeoutException e) {
-            return "asl-timeout";
-        } finally {
-            // A queued callback must never run later. Do not interrupt the HMI thread.
-            if (!task.isDone()) task.cancel(false);
-        }
+    static int targetFor(int profile) {
+        if (Ignition.validProfile(profile) == 0) return 0;
+        return profile == EFFICIENCY ? EFFICIENCY : COMFORT;
     }
 
-    private String poll(long elapsed, long sampledAt, long deadline) throws IOException {
-        maxQueueMs = Math.max(maxQueueMs, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - sampledAt));
-        if (closed || System.nanoTime() >= deadline) return "expired";
-        ASLClientAPIRegistry registry = ServiceManager.aslClientAPIRegistry;
-        if (registry == null) return "wait-registry";
-        if (mode == null) mode = registry.getAPI(CarDrivingModeAPI.class, ASLClientAPIRegistry.DEFAULT_INSTANCE);
-        if (power == null) power = registry.getAPI(VehicleDynamicsAPI.class, ASLClientAPIRegistry.DEFAULT_INSTANCE);
-        long nowMs = elapsed + TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - sampledAt);
-        if (!sent && nowMs >= DELAY_MS) {
-            // A queued task may outlive disarm or suspend. Recheck against boot time.
-            if (!Files.isRegularFile(DIR.resolve("armed"))) return "cancelled";
-            nowMs = uptimeMs() - start;
-        }
-        boolean pending = decisionProfile == 0;
-        String result = step(mode, power, nowMs, deadline);
-        if (pending && decisionProfile != 0) {
-            Ignition.log("first-valid cycle=" + cycle + " elapsed_ms=" + nowMs
-                    + " profile=" + Ignition.describe(decisionProfile)
-                    + " target=" + Ignition.describe(targetFor(decisionProfile)));
-        }
-        return result;
+    void cancel() { closed = true; ecoPending = false; }
+    boolean waiting() { return !closed && !triggered; }
+
+    void observeProfile(int id) {
+        if (!waiting() || decisionProfile != 0 || Ignition.validProfile(id) == 0) return;
+        decisionProfile = id;
+        Ignition.log("first-valid cycle=" + cycle + " profile=" + Ignition.describe(id)
+                + " target=" + Ignition.describe(targetFor(id)));
     }
 
-    String step(CarDrivingModeAPI fpa, VehicleDynamicsAPI ignition, long elapsed, long deadline) {
-        if (closed || System.nanoTime() >= deadline) return "expired";
-        if (!sent && elapsed >= EXPIRES_MS) return "expired";
-        if (decisionProfile == 0) {
-            decisionProfile = Ignition.profile(fpa);
-            if (decisionProfile == 0) return "wait-ignition-profile";
-        }
-        if (!sent && elapsed < DELAY_MS) return "wait-delay";
+    private boolean live(CarDrivingModeAPI mode, VehicleDynamicsAPI power) {
+        if (closed || mode == null || power == null
+                || mode.getAPIState() != ASLClientAPI.API_STATE_CONNECTED
+                || power.getAPIState() != ASLClientAPI.API_STATE_CONNECTED) return false;
+        VehicleDynamicsAPI.Attributes a = power.attributes();
+        return a != null && a.isVehicleStateIgnitionValid()
+                && a.getVehicleStateIgnition() == VehicleDynamicsAPI.Enumerations.VehicleStateValue.ON;
+    }
+
+    private void request(CarDrivingModeAPI mode, int id, long now) {
+        String detail = " cycle=" + cycle + " request=" + Ignition.describe(id);
+        Ignition.log("dispatch" + detail + " sent_at_ms=" + (now - start) + " ecu_verified=false");
+        mode.requests().setCurrentProfile(code ->
+                Ignition.log("response" + detail + " code=" + code + " ecu_verified=false"), id);
+    }
+
+    // Return true only when a single delayed Eco request should be scheduled.
+    boolean onSpeed(double speed, long now, CarDrivingModeAPI mode, VehicleDynamicsAPI power) {
+        if (!waiting() || !(speed > 1 && speed <= 260)) return false;
+        if (decisionProfile == 0) observeProfile(Ignition.profile(mode));
+        triggered = true;
         int target = targetFor(decisionProfile);
-        boolean connected = fpa != null && fpa.getAPIState() == ASLClientAPI.API_STATE_CONNECTED;
-        CarDrivingModeAPI.Attributes a = connected ? fpa.attributes() : null;
-        int current = a != null && a.isCurrentProfileValid() ? a.getCurrentProfile() : 0;
-        if (sent) {
-            if (response > 0) return "rejected-or-error";
-            // A cached value alone cannot confirm a same-mode request.
-            if (current == target && initial == 0) return "readback-target";
-            if (current == target && initial != target) return "confirmed";
-            if (current == target && response == 0) return "resent";
-            if (elapsed - sentAtMs >= 4000) return "unconfirmed";
-            return "wait-readback";
+        Ignition.log("speed-trigger cycle=" + cycle + " speed_kmh=" + speed + " elapsed_ms=" + (now - start)
+                + " profile=" + Ignition.describe(decisionProfile) + " target=" + Ignition.describe(target));
+        if (target == 0 || !live(mode, power)) {
+            Ignition.log("skipped-invalid-state cycle=" + cycle + " sent=false");
+            return false;
         }
-        if (!connected) return "wait-profile";
-        if (ignition == null || ignition.getAPIState() != ASLClientAPI.API_STATE_CONNECTED)
-            return "wait-power";
-        VehicleDynamicsAPI.Attributes p = ignition.attributes();
-        if (!p.isVehicleStateIgnitionValid()) return "wait-ignition";
-        if (p.getVehicleStateIgnition() != VehicleDynamicsAPI.Enumerations.VehicleStateValue.ON) return "ignition-off";
-        if (!a.isDrivingProfilesValid()) return "wait-availability";
-        if (!available(a.getDrivingProfiles(), target)) return "target-unavailable";
-        if (closed || System.nanoTime() >= deadline) return "cancelled";
-        // The pre-request readback never overrides the ignition snapshot.
-        initial = current;
-        // Set before dispatch. An exception or missing acknowledgement must never cause a retry.
-        sentAtMs = elapsed;
-        sent = true;
-        fpa.requests().setCurrentProfile(result -> response = result, target);
-        return "wait-readback";
+        firstAt = now;
+        request(mode, COMFORT, now);
+        ecoPending = target == EFFICIENCY && !closed;
+        return ecoPending;
     }
 
-    private void report(String result) {
-        String line = result + " target=" + Ignition.describe(targetFor(decisionProfile))
-                + " before_request=" + Ignition.describe(initial) + " sent=" + sent + " response=" + response
-                + " sent_at_ms=" + sentAtMs + " elapsed_ms=" + elapsedMs
-                + " max_queue_ms=" + maxQueueMs + " cycle=" + cycle + " start_ms=" + start;
-        Ignition.log(line);
-    }
-
-    @Override public void run() {
-        String result = "wait-asl";
-        try {
-            Path armed = DIR.resolve("armed");
-            while (!closed && Files.isRegularFile(armed)) {
-                long sampledAt = System.nanoTime();
-                long elapsed = elapsedMs = uptimeMs() - start;
-                if (elapsed < 0 || (!sent && elapsed >= EXPIRES_MS) ||
-                        (sent && elapsed >= sentAtMs + 4000)) break;
-                if ((elapsed >= DELAY_MS || decisionProfile == 0) && ServiceManager.aslThreadSwitch != null) {
-                    long limit = deadlineNanos(sampledAt, elapsed);
-                    FutureTask<String> task = new FutureTask<>(() -> poll(elapsed, sampledAt, limit));
-                    ServiceManager.aslThreadSwitch.enqueue(task);
-                    result = awaitAsl(task, limit);
-                    if (sent && ("asl-timeout".equals(result) || "expired".equals(result)))
-                        result = "unconfirmed";
-                    if (!result.startsWith("wait-")) break;
-                }
-                // Sleep on the worker, never the vehicle's ASL thread.
-                long remaining = DELAY_MS - (uptimeMs() - start);
-                if (elapsed < DELAY_MS && remaining <= 0) continue;
-                Thread.sleep(remaining > 0 ? Math.min(remaining, 500) : 100);
-            }
-            if (closed && !sent) result = "cancelled";
-            else if (result.startsWith("wait-")) result = sent ? "unconfirmed" : "skipped-" + result;
-        } catch (Exception | LinkageError e) {
-            Throwable cause = e.getCause() == null ? e : e.getCause();
-            result = "error-" + cause.getClass().getSimpleName();
-        } finally {
-            closed = true;
-            try { if (start >= 0) elapsedMs = uptimeMs() - start; } catch (IOException ignored) { }
-            report(result);
+    void finishEco(long now, CarDrivingModeAPI mode, VehicleDynamicsAPI power) {
+        if (!ecoPending) return;
+        ecoPending = false;
+        if (now < firstAt || now - firstAt >= 2000 || !live(mode, power)) {
+            Ignition.log("eco-cancelled cycle=" + cycle + " elapsed_ms=" + (now - start));
+            return;
         }
+        request(mode, EFFICIENCY, now);
     }
 }

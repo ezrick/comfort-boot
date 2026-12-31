@@ -1,4 +1,4 @@
-package vw.comfort.profiles;
+package vw.comfort.restore;
 
 import com.sun.tools.attach.VirtualMachine;
 import java.nio.charset.StandardCharsets;
@@ -8,7 +8,7 @@ import java.nio.file.Paths;
 
 /** Runs in a separate JVM. Only the factory SW 2995 HMI is eligible. */
 public final class Start {
-    private static final Path RUN = Paths.get("/run/vw-comfort-profiles");
+    private static final Path RUN = Paths.get("/run/vw-comfort-restore");
 
     public static void main(String[] args) throws Exception {
         if (args.length != 2 || !args[1].matches("boot|watch") || !args[0].matches("[1-9][0-9]*")) throw new IllegalArgumentException();

@@ -11,8 +11,8 @@ $null = New-Item -ItemType Directory -Force -Path "$out\classes","$out\tests"
 if ($LASTEXITCODE) { throw 'Build failed' }
 & "$jdk\bin\javac.exe" --release 8 -encoding UTF-8 -cp "$hmi;$out\classes" -d "$out\tests" "$PSScriptRoot\test\ComfortTest.java"
 if ($LASTEXITCODE) { throw 'Test build failed' }
-& "$jdk\bin\java.exe" -cp "$out\tests;$out\classes;$hmi" vw.comfort.profiles.ComfortTest
+& "$jdk\bin\java.exe" -cp "$out\tests;$out\classes;$hmi" vw.comfort.restore.ComfortTest
 if ($LASTEXITCODE) { throw 'Test failed' }
-Set-Content -Encoding ascii -LiteralPath "$out\manifest.mf" -Value "Agent-Class: vw.comfort.profiles.Ignition"
-& "$jdk\bin\jar.exe" cfm "$out\comfort.jar" "$out\manifest.mf" -C "$out\classes" vw/comfort/profiles
+Set-Content -Encoding ascii -LiteralPath "$out\manifest.mf" -Value "Agent-Class: vw.comfort.restore.Ignition"
+& "$jdk\bin\jar.exe" cfm "$out\comfort.jar" "$out\manifest.mf" -C "$out\classes" vw/comfort/restore
 if ($LASTEXITCODE) { throw 'Packaging failed' }
