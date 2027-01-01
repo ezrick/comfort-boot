@@ -58,7 +58,7 @@ case "$1" in
         ;;
     status)
         if grep -Fqx "$entry" "$hook"; then echo autostart=enabled; else echo autostart=disabled; fi
-        echo trigger=speed-gt-1kmh
+        echo trigger=driving-ready-on
         if [ -f "$run/status" ]; then cat "$run/status"; else echo no-run-this-boot; fi
         if [ -f "$base/ignition.log" ]; then tail -n 10 "$base/ignition.log"; fi
         if [ -f "$run/fallback.log" ]; then tail -n 10 "$run/fallback.log"; fi

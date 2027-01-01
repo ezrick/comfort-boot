@@ -2,15 +2,14 @@ package vw.comfort.restore;
 
 import de.vw.mib.asl.clientapi.ASLClientAPI;
 import de.vw.mib.asl.clientapi.car.fpa.CarDrivingModeAPI;
-import de.vw.mib.asl.clientapi.car.unit.UnitBasedInteger;
 import de.vw.mib.asl.clientapi.vehicledynamics.VehicleDynamicsAPI;
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.nio.file.*;
 import static de.vw.mib.asl.clientapi.car.fpa.CarDrivingModeAPI.Enumerations.CharismaProfiles.COMFORT;
+import static de.vw.mib.asl.clientapi.car.fpa.CarDrivingModeAPI.Enumerations.CharismaProfiles.DYNAMIC;
 import static de.vw.mib.asl.clientapi.car.fpa.CarDrivingModeAPI.Enumerations.CharismaProfiles.EFFICIENCY;
-import static de.vw.mib.asl.clientapi.car.unit.CarUnitAPI.Enumerations.Unit.KILOMETERS_PER_HOUR;
-import static de.vw.mib.asl.clientapi.car.unit.CarUnitAPI.Enumerations.Unit.MILES_PER_HOUR;
+import static de.vw.mib.asl.clientapi.vehicledynamics.VehicleDynamicsAPI.Enumerations.VehicleStateValue.*;
 
 /** One ignition cycle. State changes and requests are serialized by the factory ASL queue. */
 public final class Comfort {
@@ -19,7 +18,8 @@ public final class Comfort {
     final long start;
     final int cycle;
     private int decisionProfile;
-    private boolean closed, triggered, ecoPending;
+    private boolean closed, triggered;
+    private int pendingTarget, round;
     private long firstAt;
 
     Comfort(long start, int cycle, int ignitionProfile) {
@@ -36,28 +36,21 @@ public final class Comfort {
         return millis(Files.readAllLines(Paths.get("/proc/uptime")).get(0));
     }
 
-    static double kmh(boolean valid, UnitBasedInteger speed) {
-        if (!valid || speed == null || !speed.isValueSet() || !speed.isUnitSet()) return -1;
-        int unit = speed.getUnit();
-        double value = speed.getValue();
-        if (unit == MILES_PER_HOUR) value *= 1.609344;
-        else if (unit != KILOMETERS_PER_HOUR) return -1;
-        return value >= 0 && value <= 260 ? value : -1;
-    }
-
     static int targetFor(int profile) {
         if (Ignition.validProfile(profile) == 0) return 0;
-        return profile == EFFICIENCY ? EFFICIENCY : COMFORT;
+        return profile == EFFICIENCY || profile == DYNAMIC ? profile : COMFORT;
     }
 
-    void cancel() { closed = true; ecoPending = false; }
+    void cancel() { closed = true; pendingTarget = 0; }
     boolean waiting() { return !closed && !triggered; }
+    int round() { return round; }
 
-    void observeProfile(int id) {
-        if (!waiting() || decisionProfile != 0 || Ignition.validProfile(id) == 0) return;
+    boolean observeProfile(int id) {
+        if (!waiting() || decisionProfile != 0 || Ignition.validProfile(id) == 0) return false;
         decisionProfile = id;
         Ignition.log("first-valid cycle=" + cycle + " profile=" + Ignition.describe(id)
                 + " target=" + Ignition.describe(targetFor(id)));
+        return true;
     }
 
     private boolean live(CarDrivingModeAPI mode, VehicleDynamicsAPI power) {
@@ -65,42 +58,61 @@ public final class Comfort {
                 || mode.getAPIState() != ASLClientAPI.API_STATE_CONNECTED
                 || power.getAPIState() != ASLClientAPI.API_STATE_CONNECTED) return false;
         VehicleDynamicsAPI.Attributes a = power.attributes();
-        return a != null && a.isVehicleStateIgnitionValid()
-                && a.getVehicleStateIgnition() == VehicleDynamicsAPI.Enumerations.VehicleStateValue.ON;
+        return a != null && a.isVehicleStateIgnitionValid() && a.getVehicleStateIgnition() == ON
+                && Ignition.readyState(a) == ON;
     }
 
     private void request(CarDrivingModeAPI mode, int id, long now) {
-        String detail = " cycle=" + cycle + " request=" + Ignition.describe(id);
+        String detail = " cycle=" + cycle + " round=" + round + " request=" + Ignition.describe(id);
         Ignition.log("dispatch" + detail + " sent_at_ms=" + (now - start) + " ecu_verified=false");
         mode.requests().setCurrentProfile(code ->
                 Ignition.log("response" + detail + " code=" + code + " ecu_verified=false"), id);
     }
 
-    // Return true only when a single delayed Eco request should be scheduled.
-    boolean onSpeed(double speed, long now, CarDrivingModeAPI mode, VehicleDynamicsAPI power) {
-        if (!waiting() || !(speed > 1 && speed <= 260)) return false;
+    // Only a valid OFF or IDLE re-arms the next ON. Keep the ignition snapshot.
+    boolean onReady(int state, long now, CarDrivingModeAPI mode, VehicleDynamicsAPI power) {
+        if (closed) return false;
+        if (state != ON) {
+            if (pendingTarget != 0) {
+                Ignition.log("restore-cancelled cycle=" + cycle + " round=" + round
+                        + " target=" + Ignition.describe(pendingTarget) + " drivingReady=" + Ignition.readyLabel(state));
+                pendingTarget = 0;
+            }
+            if (state == OFF || state == IDLE) triggered = false;
+            return false;
+        }
+        if (!waiting()) return false;
         if (decisionProfile == 0) observeProfile(Ignition.profile(mode));
-        triggered = true;
-        int target = targetFor(decisionProfile);
-        Ignition.log("speed-trigger cycle=" + cycle + " speed_kmh=" + speed + " elapsed_ms=" + (now - start)
-                + " profile=" + Ignition.describe(decisionProfile) + " target=" + Ignition.describe(target));
-        if (target == 0 || !live(mode, power)) {
+        if (decisionProfile == 0) {
+            Ignition.log("wait-profile cycle=" + cycle + " drivingReady=ON elapsed_ms=" + (now - start));
+            return false;
+        }
+        if (!live(mode, power)) {
             Ignition.log("skipped-invalid-state cycle=" + cycle + " sent=false");
             return false;
         }
+        triggered = true;
+        round++;
+        int target = targetFor(decisionProfile);
+        Ignition.log("ready-trigger cycle=" + cycle + " round=" + round + " drivingReady=ON elapsed_ms=" + (now - start)
+                + " profile=" + Ignition.describe(decisionProfile) + " target=" + Ignition.describe(target));
         firstAt = now;
+        pendingTarget = target == COMFORT ? 0 : target;
         request(mode, COMFORT, now);
-        ecoPending = target == EFFICIENCY && !closed;
-        return ecoPending;
+        return pendingTarget != 0;
     }
 
-    void finishEco(long now, CarDrivingModeAPI mode, VehicleDynamicsAPI power) {
-        if (!ecoPending) return;
-        ecoPending = false;
+    void finishRestore(int expectedRound, long now, CarDrivingModeAPI mode, VehicleDynamicsAPI power) {
+        // A stale timer from a previous READY pulse must not consume the new request.
+        if (expectedRound != round) return;
+        int target = pendingTarget;
+        if (target == 0) return;
+        pendingTarget = 0;
         if (now < firstAt || now - firstAt >= 2000 || !live(mode, power)) {
-            Ignition.log("eco-cancelled cycle=" + cycle + " elapsed_ms=" + (now - start));
+            Ignition.log("restore-cancelled cycle=" + cycle + " round=" + round + " target=" + Ignition.describe(target)
+                    + " elapsed_ms=" + (now - start));
             return;
         }
-        request(mode, EFFICIENCY, now);
+        request(mode, target, now);
     }
 }

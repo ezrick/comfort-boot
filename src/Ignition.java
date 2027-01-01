@@ -3,8 +3,6 @@ package vw.comfort.restore;
 import de.vw.mib.asl.clientapi.ASLClientAPI;
 import de.vw.mib.asl.clientapi.ASLClientAPIRegistry;
 import de.vw.mib.asl.clientapi.car.fpa.CarDrivingModeAPI;
-import de.vw.mib.asl.clientapi.car.boardcomputer.CarBoardComputerAPI;
-import de.vw.mib.asl.clientapi.car.unit.UnitBasedInteger;
 import de.vw.mib.asl.clientapi.vehicledynamics.VehicleDynamicsAPI;
 import de.vw.mib.asl.framework.internal.framework.ServiceManager;
 
@@ -15,12 +13,12 @@ import java.nio.file.*;
 import java.time.Instant;
 import java.util.concurrent.*;
 import static de.vw.mib.asl.clientapi.vehicledynamics.VehicleDynamicsAPI.Attributes.VehicleStateIgnition;
-import static de.vw.mib.asl.clientapi.car.boardcomputer.CarBoardComputerAPI.Attributes.CurrentSpeedInteger;
+import static de.vw.mib.asl.clientapi.vehicledynamics.VehicleDynamicsAPI.Attributes.VehicleStateDrivingReady;
 import static de.vw.mib.asl.clientapi.car.fpa.CarDrivingModeAPI.Attributes.CurrentProfile;
 import static de.vw.mib.asl.clientapi.vehicledynamics.VehicleDynamicsAPI.Enumerations.VehicleStateValue.*;
 import static vw.comfort.restore.Comfort.DIR;
 
-/** Subscribe once in the factory ASL queue. Each rising edge owns a separate one-shot task. */
+/** Stay subscribed across ignition cycles and repeated driving-ready transitions. */
 public final class Ignition extends VehicleDynamicsAPI.Listener.Adapter {
     private static final Path LOG = Paths.get("/lge/app_rw/vw-comfort-boot/ignition.log");
     private static final ExecutorService writer = Executors.newSingleThreadExecutor(r -> {
@@ -30,43 +28,56 @@ public final class Ignition extends VehicleDynamicsAPI.Listener.Adapter {
     });
     private final Edges edges;
     private VehicleDynamicsAPI power;
-    private CarBoardComputerAPI board;
     private CarDrivingModeAPI mode;
     private Comfort active;
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor(r -> {
-        Thread t = new Thread(r, "VW Eco timer");
+        Thread t = new Thread(r, "VW profile restore timer");
         t.setDaemon(true);
         return t;
     });
     private final CarDrivingModeAPI.Listener profiles = new CarDrivingModeAPI.Listener.Adapter() {
         @Override public void updateCurrentProfile(boolean valid, int id) {
-            if (valid && active != null) active.observeProfile(id);
-        }
-    };
-    private final CarBoardComputerAPI.Listener speeds = new CarBoardComputerAPI.Listener.Adapter() {
-        @Override public void updateCurrentSpeedInteger(boolean valid, UnitBasedInteger value) {
-            Comfort task = active;
-            if (task == null || !task.waiting()) return;
-            try {
-                double speed = Comfort.kmh(valid, value);
-                if (speed <= 1 || !Files.isRegularFile(DIR.resolve("armed"))) return;
-                if (task.onSpeed(speed, Comfort.uptimeMs(), mode, power))
-                    timer.schedule(() -> enqueueEco(task), Comfort.GAP_MS, TimeUnit.MILLISECONDS);
-            } catch (IOException | RuntimeException | LinkageError e) {
-                task.cancel();
-                log("speed-error cycle=" + task.cycle + " error=" + e.getClass().getSimpleName());
-            }
+            if (valid && active != null && active.observeProfile(id)) checkReady("profile", null);
         }
     };
 
-    private void enqueueEco(Comfort task) {
+    static int readyState(VehicleDynamicsAPI.Attributes a) {
+        return a != null && a.isVehicleStateDrivingReadyValid() ? a.getVehicleStateDrivingReady() : -1;
+    }
+
+    static String readyLabel(int state) {
+        return state == ON ? "ON" : state == OFF ? "OFF" : state == IDLE ? "IDLE" : "UNKNOWN";
+    }
+
+    @Override public void updateVehicleStateDrivingReady(boolean valid, int value) {
+        checkReady("event", valid ? value : -1);
+    }
+
+    private void checkReady(String source, Integer eventState) {
+        Comfort task = active;
+        try {
+            if (!Files.isRegularFile(DIR.resolve("armed"))) return;
+            int state = eventState == null ? readyState(power.attributes()) : eventState;
+            long now = Comfort.uptimeMs();
+            log("driving-ready cycle=" + edges.cycle + " drivingReady=" + readyLabel(state)
+                    + " source=" + source + " uptime_ms=" + now);
+            if (task != null && task.onReady(state, now, mode, power)) {
+                int round = task.round();
+                timer.schedule(() -> enqueueRestore(task, round), Comfort.GAP_MS, TimeUnit.MILLISECONDS);
+            }
+        } catch (IOException | RuntimeException | LinkageError e) {
+            log("ready-error cycle=" + edges.cycle + " error=" + e.getClass().getSimpleName());
+        }
+    }
+
+    private void enqueueRestore(Comfort task, int round) {
         try {
             ServiceManager.aslThreadSwitch.enqueue(() -> {
                 try {
                     if (task == active && Files.isRegularFile(DIR.resolve("armed")))
-                        task.finishEco(Comfort.uptimeMs(), mode, power);
+                        task.finishRestore(round, Comfort.uptimeMs(), mode, power);
                 } catch (IOException | RuntimeException | LinkageError e) {
-                    log("eco-error cycle=" + task.cycle + " error=" + e.getClass().getSimpleName());
+                    log("restore-error cycle=" + task.cycle + " error=" + e.getClass().getSimpleName());
                 }
             });
         } catch (RuntimeException | LinkageError e) {
@@ -129,7 +140,7 @@ public final class Ignition extends VehicleDynamicsAPI.Listener.Adapter {
                 try {
                     if (active != null) active.cancel();
                     if (power != null) power.attributes().unsubscribe(this, VehicleStateIgnition);
-                    if (board != null) board.attributes().unsubscribe(speeds, CurrentSpeedInteger);
+                    if (power != null) power.attributes().unsubscribe(this, VehicleStateDrivingReady);
                     if (mode != null) mode.attributes().unsubscribe(profiles, CurrentProfile);
                     status("disabled");
                 } catch (RuntimeException | LinkageError ignored) { }
@@ -145,13 +156,11 @@ public final class Ignition extends VehicleDynamicsAPI.Listener.Adapter {
         if (registry == null) return false;
         power = registry.getAPI(VehicleDynamicsAPI.class, ASLClientAPIRegistry.DEFAULT_INSTANCE);
         if (power == null || power.getAPIState() != ASLClientAPI.API_STATE_CONNECTED) return false;
-        board = registry.getAPI(CarBoardComputerAPI.class, ASLClientAPIRegistry.DEFAULT_INSTANCE);
         mode = registry.getAPI(CarDrivingModeAPI.class, ASLClientAPIRegistry.DEFAULT_INSTANCE);
-        if (board == null || board.getAPIState() != ASLClientAPI.API_STATE_CONNECTED
-                || mode == null || mode.getAPIState() != ASLClientAPI.API_STATE_CONNECTED) return false;
+        if (mode == null || mode.getAPIState() != ASLClientAPI.API_STATE_CONNECTED) return false;
         VehicleDynamicsAPI.Attributes attributes = power.attributes();
         status("listening ignition=unknown");
-        board.attributes().subscribe(speeds, CurrentSpeedInteger);
+        attributes.subscribe(this, VehicleStateDrivingReady);
         mode.attributes().subscribe(profiles, CurrentProfile);
         attributes.subscribe(this, VehicleStateIgnition);
         if (attributes.isVehicleStateIgnitionValid()) updateVehicleStateIgnition(true, attributes.getVehicleStateIgnition());
@@ -188,19 +197,20 @@ public final class Ignition extends VehicleDynamicsAPI.Listener.Adapter {
             if (!Files.isRegularFile(DIR.resolve("armed"))) return;
             if (!valid) { status("listening ignition=unknown"); return; }
             String state = "source=VehicleDynamics ignition=" + (on ? "on" : "off") + " cycle=" + edges.cycle
-                    + " trigger=speed-gt-1kmh off_min_ms=" + Edges.MIN_OFF_MS + " rule=eco-via-comfort";
+                    + " trigger=driving-ready-on off_min_ms=" + Edges.MIN_OFF_MS + " rule=eco-sport-via-comfort";
             status("listening " + state);
             if ("debounced".equals(event)) {
                 log("debounced cycle=" + edges.cycle + " off_ms=" + edges.offMs + " start_ms=" + start);
                 return;
             }
-            CarBoardComputerAPI.Attributes b = board.attributes();
-            double kmh = b.isCurrentSpeedIntegerValid() ? Comfort.kmh(true, b.getCurrentSpeedInteger()) : -1;
+            int ready = readyState(power.attributes());
             int id = profile(mode);
-            log(event + " " + state + " start_ms=" + start + " speed_kmh=" + kmh + " profile=" + describe(id)
+            log(event + " " + state + " start_ms=" + start + " drivingReady=" + readyLabel(ready) + " profile=" + describe(id)
                     + ("ignition".equals(event) ? " target=" + describe(Comfort.targetFor(id)) : ""));
             if (!"ignition".equals(event)) return;
             active = new Comfort(start, edges.cycle, id);
+            // READY may already be ON when the listener attaches after a cold boot.
+            if (ready == ON) checkReady("ignition", ready);
         } catch (IOException | RuntimeException | LinkageError e) {
             status("ignition-error-" + e.getClass().getSimpleName());
         }
